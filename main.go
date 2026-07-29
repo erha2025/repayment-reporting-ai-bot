@@ -34,6 +34,7 @@ func main() {
 
 	// API 路由
 	r.GET("/api/ping", controller.Ping)
+	r.POST("/api/chat", controller.Chat)
 
 	r.Run(":8081")
 }
