@@ -1,40 +1,33 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
+	"flag"
+	"fmt"
+	"log"
 	"repayment/controller"
-
-	"github.com/gin-gonic/gin"
+	"repayment/etc"
 )
 
 func main() {
-	r := gin.Default()
+	// 定义配置文件路径 flag
+	configPath := flag.String("config", "conf/config.yaml", "配置文件路径")
+	flag.Parse()
 
-	// 静态文件服务
-	staticDir := "static"
-	// 获取当前工作目录的绝对路径
-	absPath, err := filepath.Abs(staticDir)
+	// 加载配置
+	var err error
+	etc.GlobalConfig, err = etc.LoadConfig(*configPath)
 	if err != nil {
-		panic(err)
+		log.Fatalf("加载配置失败: %v", err)
 	}
 
-	// 检查 static 目录是否存在
-	if _, err := os.Stat(absPath); os.IsNotExist(err) {
-		panic("static directory does not exist")
+	fmt.Printf("使用配置文件: %s\n", *configPath)
+	fmt.Printf("服务器地址: %s\n", etc.GlobalConfig.GetListenAddress())
+
+	// 配置路由
+	r := controller.SetupRouter()
+
+	// 使用配置中的端口启动服务
+	if err := r.Run(etc.GlobalConfig.GetListenAddress()); err != nil {
+		log.Fatalf("启动服务失败: %v", err)
 	}
-
-	// 访问根路径时返回 index.html
-	r.GET("/", func(c *gin.Context) {
-		c.File(filepath.Join(absPath, "index.html"))
-	})
-
-	// 其他静态文件的访问（如 /style.css, /js/app.js 等）
-	r.Static("/static", absPath)
-
-	// API 路由
-	r.GET("/api/ping", controller.Ping)
-	r.POST("/api/chat", controller.Chat)
-
-	r.Run(":8081")
 }

@@ -3,7 +3,12 @@ package controller
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"time"
+
+	"repayment/etc"
 
 	"github.com/gin-gonic/gin"
 )
@@ -49,60 +54,118 @@ func Chat(c *gin.Context) {
 		c.Writer.Flush()
 	}
 
-	// 模拟大模型响应流程
-	go simulateLLMResponse(req, sse, done)
+	// 调用 Siliconflow API
+	go callSiliconflowAPI(req, sse, done)
 
 	// 等待完成信号
 	<-done
 }
 
-// simulateLLMResponse 模拟大模型响应
-func simulateLLMResponse(req ChatRequest, sse func(string, interface{}), done chan struct{}) {
+// callSiliconflowAPI 调用 Siliconflow API
+func callSiliconflowAPI(req ChatRequest, sse func(string, interface{}), done chan struct{}) {
 	defer close(done)
 
-	// 思考过程
-	time.Sleep(500 * time.Millisecond)
-	sse("thinking", fmt.Sprintf("用户问的是: %s。我需要查询报备信息...", req.Query))
+	// 获取 Siliconflow 配置
+	modelCfg := etc.GlobalConfig.GetSiliconflowModelConfig()
 
-	// 思考更多
-	time.Sleep(800 * time.Millisecond)
-	sse("thinking", "让我分析一下需要调用的工具和参数...")
+	// 构建请求
+	url := modelCfg.BaseURL + "/chat/completions"
+	requestBody := map[string]interface{}{
+		"model":      modelCfg.Model,
+		"messages":   []map[string]string{{"role": "user", "content": req.Query}},
+		"max_tokens": modelCfg.MaxTokens,
+		"stream":     true,
+	}
 
-	// 工具调用
-	time.Sleep(500 * time.Millisecond)
-	sse("tool_call", map[string]interface{}{
-		"name": "query_report",
-		"arguments": map[string]interface{}{
-			"session_id": req.SessionID,
-			"query":      req.Query,
-		},
-	})
+	jsonData, err := json.Marshal(requestBody)
+	if err != nil {
+		sse("error", "请求序列化失败: "+err.Error())
+		return
+	}
 
-	// 工具返回结果
-	time.Sleep(1000 * time.Millisecond)
-	sse("tool_result", map[string]interface{}{
-		"status": "success",
-		"data": []map[string]interface{}{
-			{
-				"report_id":   "RPT001",
-				"report_name": "2026年7月财务报备",
-				"status":      "已提交",
-				"submit_time": "2026-07-07 10:30:00",
-			},
-			{
-				"report_id":   "RPT002",
-				"report_name": "2026年Q2经营报备",
-				"status":      "审核中",
-				"submit_time": "2026-07-01 15:20:00",
-			},
-		},
-	})
+	// 创建 HTTP 请求
+	httpReq, err := http.NewRequest("POST", url, strings.NewReader(string(jsonData)))
+	if err != nil {
+		sse("error", "创建请求失败: "+err.Error())
+		return
+	}
 
-	// 最终回答
-	time.Sleep(500 * time.Millisecond)
-	sse("answer", fmt.Sprintf("根据您的查询，已找到以下报备信息：\n\n1. RPT001 - 2026年7月财务报备（状态：已提交）\n2. RPT002 - 2026年Q2经营报备（状态：审核中）\n\n如需查看详细信息，请告知。"))
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+modelCfg.APIKey)
 
-	// 完成
-	time.Sleep(200 * time.Millisecond)
+	// 发送请求
+	client := &http.Client{Timeout: 120 * time.Second}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		sse("error", "请求失败: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		sse("error", fmt.Sprintf("API错误: %s", string(body)))
+		return
+	}
+
+	// 流式读取响应
+	buf := make([]byte, 4096)
+	var fullContent strings.Builder
+
+	for {
+		n, err := resp.Body.Read(buf)
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			sse("error", "读取响应失败: "+err.Error())
+			return
+		}
+
+		// 解析 SSE 数据
+		data := string(buf[:n])
+		lines := strings.Split(data, "\n")
+
+		for _, line := range lines {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+
+			jsonStr := line[6:]
+			if jsonStr == "[DONE]" {
+				// 完成
+				if fullContent.Len() > 0 {
+					sse("answer", fullContent.String())
+				}
+				sse("done", "对话结束")
+				return
+			}
+
+			// 解析 JSON 响应
+			var chunk map[string]interface{}
+			if err := json.Unmarshal([]byte(jsonStr), &chunk); err != nil {
+				continue
+			}
+
+			// 提取 delta 内容
+			if choices, ok := chunk["choices"].([]interface{}); ok && len(choices) > 0 {
+				if choice, ok := choices[0].(map[string]interface{}); ok {
+					if delta, ok := choice["delta"].(map[string]interface{}); ok {
+						if content, ok := delta["content"].(string); ok && content != "" {
+							fullContent.WriteString(content)
+							// 实时推送内容
+							sse("thinking", content)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 如果循环正常结束，发送完成
+	if fullContent.Len() > 0 {
+		sse("answer", fullContent.String())
+	}
 	sse("done", "对话结束")
 }
