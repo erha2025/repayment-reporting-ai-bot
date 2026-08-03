@@ -15,9 +15,22 @@ func Ping(c *gin.Context) {
 	})
 }
 
+type ChatParams struct {
+	Prompt string `json:"prompt" binding:"required"`
+}
+
+var history []adk.Message
+
 func TestChatAgent(c *gin.Context) {
-	ctx := c.Request.Context()
-	//初始化模型
+	var params ChatParams
+	if err := c.ShouldBindJSON(&params); err != nil {
+		c.JSON(400, gin.H{
+			"error": "无效的请求参数: " + err.Error(),
+		})
+		return
+	}
+
+	ctx := c.Request.Context() //初始化模型
 	model, err := robots.GetChatModel(ctx)
 	if err != nil {
 		c.JSON(500, gin.H{
@@ -40,12 +53,13 @@ func TestChatAgent(c *gin.Context) {
 	})
 	// 执行对话
 	input := []adk.Message{
-		schema.UserMessage("Hello, please introduce yourself."),
+		schema.UserMessage(params.Prompt),
 	}
+	history = append(history, input...)
 
 	// ========== 非流式修改重点 ==========
 	// Run 在非流式下会阻塞，一次性返回单个 event，不用 for 循环迭代
-	eventStream := runner.Run(ctx, input)
+	eventStream := runner.Run(ctx, history)
 	event, ok := eventStream.Next()
 	if !ok {
 		c.JSON(500, gin.H{
@@ -70,6 +84,7 @@ func TestChatAgent(c *gin.Context) {
 		})
 		return
 	}
+	history = append(history, msg)
 	c.JSON(200, gin.H{
 		"message": msg.Content,
 	})
